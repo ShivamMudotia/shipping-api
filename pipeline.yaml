@@ -16,8 +16,8 @@ required_credentials:
 application_contract:
   language: Java 21 and Maven
   repository_files:
-    - pom.xml
-    - Dockerfile
+    - app/pom.xml
+    - app/Dockerfile
   requirements:
     - Maven must produce the executable JAR at JAR_PATH, JUnit XML under target/surefire-reports, and JaCoCo XML at target/site/jacoco/jacoco.xml.
     - The Dockerfile must package that tested JAR without rebuilding it.
@@ -84,28 +84,30 @@ jenkinsfile: |
                   git branch: params.GIT_BRANCH,
                       credentialsId: 'gitea-credentials',
                       url: params.GITEA_REPO_URL
-                  sh 'mkdir -p reports'
+                  sh 'test -f app/pom.xml && mkdir -p app/reports'
               }
           }
 
           stage('Gitleaks') {
               steps {
-                  sh 'gitleaks git --redact=100 --report-format=json --report-path=reports/gitleaks.json .'
+                  sh 'gitleaks git --redact=100 --report-format=json --report-path=app/reports/gitleaks.json .'
               }
           }
 
           stage('Maven build and tests') {
               steps {
                   sh '''
+                      cd app
                       mvn -B clean verify
                       test -f "$JAR_PATH"
+                      test -n "$(find target/surefire-reports -name 'TEST-*.xml' -type f -print -quit)"
                       test -s target/site/jacoco/jacoco.xml
                       python3 -m zipfile -c reports/jacoco-html.zip target/site/jacoco
                   '''.stripIndent()
               }
               post {
                   always {
-                      junit testResults: 'target/surefire-reports/TEST-*.xml', allowEmptyResults: false
+                      junit testResults: 'app/target/surefire-reports/TEST-*.xml', allowEmptyResults: true
                   }
               }
           }
@@ -113,6 +115,7 @@ jenkinsfile: |
           stage('Semgrep and dependency checks') {
               steps {
                   sh '''
+                      cd app
                       semgrep scan --config p/java --metrics=off --error \
                           --json-output=reports/semgrep.json src
                       mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
@@ -120,6 +123,7 @@ jenkinsfile: |
                   '''.stripIndent()
                   withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
                       sh '''
+                          cd app
                           set +x
                           if [ -z "$NVD_API_KEY" ]; then
                               echo 'The nvd-api-key Jenkins credential is empty' >&2
@@ -148,6 +152,7 @@ jenkinsfile: |
                       withSonarQubeEnv('SonarQube') {
                           withEnv(['SONAR_SCANNER_HOME=' + scannerHome]) {
                               sh '''
+                                  cd app
                                   "$SONAR_SCANNER_HOME/bin/sonar-scanner" \
                                       -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
                                       -Dsonar.sources=src/main/java \
@@ -173,6 +178,7 @@ jenkinsfile: |
                           ':' + commit + '-' + env.BUILD_NUMBER
                   }
                   sh '''
+                      cd app
                       docker buildx build --load --tag "$CANDIDATE" .
                       trivy fs --severity CRITICAL --exit-code 1 \
                           --format json --output reports/trivy-fs.json .
@@ -193,6 +199,7 @@ jenkinsfile: |
                       sh '''
                           |set -eu
                           |set +x
+                          |cd app
                           |export DOCKER_CONFIG
                           |DOCKER_CONFIG="$(mktemp -d)"
                           |MAVEN_SETTINGS="$DOCKER_CONFIG/settings.xml"
@@ -232,6 +239,7 @@ jenkinsfile: |
               steps {
                   timeout(time: 10, unit: 'MINUTES') {
                       sh '''
+                          |cd app
                           |image="$(cat reports/published-image.txt)"
                           |container="$(docker run -d --network "$LAB_NETWORK" -e PORT="$APP_PORT" "$image")"
                           |trap 'docker rm -f "$container" >/dev/null' EXIT
@@ -310,7 +318,7 @@ jenkinsfile: |
           stage('Promotion approval') {
               steps {
                   script {
-                      def image = readFile('reports/published-image.txt').trim()
+                      def image = readFile('app/reports/published-image.txt').trim()
                       def approver = timeout(time: 15, unit: 'MINUTES') {
                           input id: 'promotion-approval',
                               message: "Approve this tested Nexus candidate?\n${image}",
@@ -318,7 +326,7 @@ jenkinsfile: |
                               cancel: 'Reject',
                               submitterParameter: 'APPROVED_BY'
                       }
-                      writeFile file: 'reports/promotion-approval.txt',
+                      writeFile file: 'app/reports/promotion-approval.txt',
                           text: "Candidate: ${image}\nApprover: ${approver ?: 'unavailable'}\n"
                   }
               }
@@ -327,7 +335,7 @@ jenkinsfile: |
 
       post {
           always {
-              archiveArtifacts artifacts: 'reports/*,target/site/jacoco/jacoco.xml', allowEmptyArchive: true
+              archiveArtifacts artifacts: 'app/reports/*,app/target/site/jacoco/jacoco.xml', allowEmptyArchive: true
           }
       }
   }
