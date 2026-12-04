@@ -1,0 +1,333 @@
+# Copy the value of jenkinsfile into the Pipeline script field of your Jenkins job.
+# This YAML is a source document. Jenkins Declarative Pipeline consumes the Groovy block.
+name: shipping-api-e2e
+job_configuration:
+  type: Pipeline
+  definition: Pipeline script
+  script_key: jenkinsfile
+  agent: built-in
+  trigger: Start manually.
+existing_credentials:
+  gitea-credentials: Jenkins Username with password
+  sonar-token: Jenkins Secret text selected by the SonarQube server entry
+  nexus-docker-credentials: Jenkins Username with password with publish access to the Nexus Docker and Maven repositories
+required_credentials:
+  nvd-api-key: Jenkins Secret text containing an active NVD API key
+application_contract:
+  language: Java 21 and Maven
+  repository_files:
+    - pom.xml
+    - Dockerfile
+  requirements:
+    - Maven must produce the executable JAR at JAR_PATH, JUnit XML under target/surefire-reports, and JaCoCo XML at target/site/jacoco/jacoco.xml.
+    - The Dockerfile must package that tested JAR without rebuilding it.
+    - The POM version must match the Nexus repository policy. The sample uses a snapshot version.
+    - The target Maven repository must match the version policy. The pipeline generates settings.xml with server ID nexus-publish.
+    - The app must respond on HEALTH_PATH and return 550 from /quote/750.
+    - The SonarQube project must exist and the analysis token must have access. The scanner polls for the Quality Gate result.
+    - Allow network access for Dependency-Check and Trivy database downloads.
+jenkinsfile: |
+  pipeline {
+      agent { label 'built-in' }
+
+      options {
+          disableConcurrentBuilds()
+          skipDefaultCheckout()
+          timeout(time: 120, unit: 'MINUTES')
+      }
+
+      tools {
+          maven 'maven'
+      }
+
+      parameters {
+          string(name: 'GITEA_REPO_URL', defaultValue: 'http://gitea:3000/admin/shipping-api')
+          string(name: 'GIT_BRANCH', defaultValue: 'main')
+          string(name: 'SONAR_PROJECT_KEY', defaultValue: 'shipping-api')
+          string(name: 'IMAGE_NAME', defaultValue: 'shipping-api')
+          string(name: 'JAR_PATH', defaultValue: 'target/shipping-api.jar')
+          string(name: 'MAVEN_REPOSITORY_URL', defaultValue: 'http://nexus:8081/repository/maven-snapshots/')
+          string(name: 'APP_PORT', defaultValue: '8080')
+          string(name: 'HEALTH_PATH', defaultValue: '/health')
+      }
+
+      environment {
+          REGISTRY_FOR_DOCKER = '127.0.0.1:8083'
+          LAB_NETWORK = 'jenkins-devsecops_default'
+      }
+
+      stages {
+          stage('Checkout') {
+              steps {
+                  deleteDir()
+                  script {
+                      if (!(params.IMAGE_NAME ==~ /[a-z0-9]+([_-][a-z0-9]+)*/)) {
+                          error('IMAGE_NAME must be a lowercase Docker repository name')
+                      }
+                      if (!(params.APP_PORT ==~ /[0-9]{1,5}/) ||
+                          params.APP_PORT.toInteger() < 1 || params.APP_PORT.toInteger() > 65535) {
+                          error('APP_PORT must be an integer between 1 and 65535')
+                      }
+                      if (!(params.HEALTH_PATH ==~ /\/[A-Za-z0-9_\/.-]*/)) {
+                          error('HEALTH_PATH must be an HTTP path starting with /')
+                      }
+                      if (![
+                          'http://nexus:8081/repository/maven-snapshots/',
+                          'http://nexus:8081/repository/maven-releases/'
+                      ].contains(params.MAVEN_REPOSITORY_URL)) {
+                          error('Select one of the two lab Nexus Maven repositories')
+                      }
+                      if (!params.GITEA_REPO_URL.startsWith('http://gitea:3000/')) {
+                          error('Set GITEA_REPO_URL to a repository on the lab Gitea service')
+                      }
+                  }
+                  git branch: params.GIT_BRANCH,
+                      credentialsId: 'gitea-credentials',
+                      url: params.GITEA_REPO_URL
+                  sh 'mkdir -p reports'
+              }
+          }
+
+          stage('Gitleaks') {
+              steps {
+                  sh 'gitleaks git --redact=100 --report-format=json --report-path=reports/gitleaks.json .'
+              }
+          }
+
+          stage('Maven build and tests') {
+              steps {
+                  sh '''
+                      mvn -B clean verify
+                      test -f "$JAR_PATH"
+                      test -s target/site/jacoco/jacoco.xml
+                      python3 -m zipfile -c reports/jacoco-html.zip target/site/jacoco
+                  '''.stripIndent()
+              }
+              post {
+                  always {
+                      junit testResults: 'target/surefire-reports/TEST-*.xml', allowEmptyResults: false
+                  }
+              }
+          }
+
+          stage('Semgrep and dependency checks') {
+              steps {
+                  sh '''
+                      semgrep scan --config p/java --metrics=off --error \
+                          --json-output=reports/semgrep.json src
+                      mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+                          -DincludeScope=runtime -DoutputDirectory=target/scan-dependencies
+                  '''.stripIndent()
+                  withCredentials([string(credentialsId: 'nvd-api-key', variable: 'NVD_API_KEY')]) {
+                      sh '''
+                          set +x
+                          if [ -z "$NVD_API_KEY" ]; then
+                              echo 'The nvd-api-key Jenkins credential is empty' >&2
+                              exit 1
+                          fi
+                          properties="$(mktemp)"
+                          trap 'rm -f "$properties"' EXIT
+                          printf 'nvd.api.key=%s\n' "$NVD_API_KEY" > "$properties"
+                          mkdir -p "$JENKINS_HOME/security-cache/dependency-check"
+                          set -- --scan "$JAR_PATH"
+                          if [ -d target/scan-dependencies ]; then
+                              set -- "$@" --scan target/scan-dependencies
+                          fi
+                          dependency-check.sh --propertyfile "$properties" --project "$IMAGE_NAME" "$@" \
+                              --data "$JENKINS_HOME/security-cache/dependency-check" \
+                              --format JSON --format HTML --out reports --failOnCVSS 9
+                      '''.stripIndent()
+                  }
+              }
+          }
+
+          stage('SonarQube analysis and Quality Gate') {
+              steps {
+                  script {
+                      def scannerHome = tool 'SonarScanner'
+                      withSonarQubeEnv('SonarQube') {
+                          withEnv(['SONAR_SCANNER_HOME=' + scannerHome]) {
+                              sh '''
+                                  "$SONAR_SCANNER_HOME/bin/sonar-scanner" \
+                                      -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
+                                      -Dsonar.sources=src/main/java \
+                                      -Dsonar.tests=src/test/java \
+                                      -Dsonar.java.binaries=target/classes \
+                                      -Dsonar.java.test.binaries=target/test-classes \
+                                      -Dsonar.junit.reportPaths=target/surefire-reports \
+                                      -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+                                      -Dsonar.qualitygate.wait=true \
+                                      -Dsonar.qualitygate.timeout=600
+                              '''.stripIndent()
+                          }
+                      }
+                  }
+              }
+          }
+
+          stage('Docker build, Trivy and Syft') {
+              steps {
+                  script {
+                      def commit = sh(script: 'git rev-parse --short=12 HEAD', returnStdout: true).trim()
+                      env.CANDIDATE = env.REGISTRY_FOR_DOCKER + '/' + params.IMAGE_NAME +
+                          ':' + commit + '-' + env.BUILD_NUMBER
+                  }
+                  sh '''
+                      docker buildx build --load --tag "$CANDIDATE" .
+                      trivy fs --severity CRITICAL --exit-code 1 \
+                          --format json --output reports/trivy-fs.json .
+                      trivy image --severity CRITICAL --exit-code 1 \
+                          --format json --output reports/trivy-image.json "$CANDIDATE"
+                      syft "docker:$CANDIDATE" -o spdx-json=reports/sbom.spdx.json
+                      test -s reports/sbom.spdx.json
+                  '''.stripIndent()
+              }
+          }
+
+          stage('Publish to Nexus') {
+              steps {
+                  withCredentials([
+                      usernamePassword(credentialsId: 'nexus-docker-credentials',
+                          usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASSWORD')
+                  ]) {
+                      sh '''
+                          |set -eu
+                          |set +x
+                          |export DOCKER_CONFIG
+                          |DOCKER_CONFIG="$(mktemp -d)"
+                          |MAVEN_SETTINGS="$DOCKER_CONFIG/settings.xml"
+                          |trap 'rm -f "$DOCKER_CONFIG/config.json" "$MAVEN_SETTINGS"; rmdir "$DOCKER_CONFIG"' EXIT
+                          |
+                          |cat > "$MAVEN_SETTINGS" <<'XML'
+                          |<settings>
+                          |  <servers>
+                          |    <server>
+                          |      <id>nexus-publish</id>
+                          |      <username>${env.NEXUS_USER}</username>
+                          |      <password>${env.NEXUS_PASSWORD}</password>
+                          |    </server>
+                          |  </servers>
+                          |</settings>
+                          |XML
+                          |
+                          |mvn -B -s "$MAVEN_SETTINGS" \\
+                          |    org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \\
+                          |    -DrepositoryId=nexus-publish -Durl="$MAVEN_REPOSITORY_URL" \\
+                          |    -Dfile="$JAR_PATH" -DpomFile=pom.xml
+                          |
+                          |printf '%s\\n' "$NEXUS_PASSWORD" | docker login --username "$NEXUS_USER" --password-stdin "$REGISTRY_FOR_DOCKER"
+                          |docker push "$CANDIDATE" > reports/nexus-image-push.txt
+                          |digest="$(awk '/digest: sha256:/ {for (i=1; i<NF; i++) if ($i=="digest:") print $(i+1)}' reports/nexus-image-push.txt)"
+                          |printf '%s\\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+                          |image="$REGISTRY_FOR_DOCKER/$IMAGE_NAME@$digest"
+                          |docker pull "$image"
+                          |printf '%s\\n' "$image" > reports/published-image.txt
+                          |test -s reports/published-image.txt
+                      '''.stripMargin()
+                  }
+              }
+          }
+
+          stage('Disposable deployment and ZAP') {
+              steps {
+                  timeout(time: 10, unit: 'MINUTES') {
+                      sh '''
+                          |image="$(cat reports/published-image.txt)"
+                          |container="$(docker run -d --network "$LAB_NETWORK" -e PORT="$APP_PORT" "$image")"
+                          |trap 'docker rm -f "$container" >/dev/null' EXIT
+                          |app_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container")"
+                          |test -n "$app_ip"
+                          |export APP_ORIGIN="http://$app_ip:$APP_PORT"
+                          |curl -fsS --retry 20 --retry-delay 2 --retry-connrefused \\
+                          |    --max-time 5 "$APP_ORIGIN$HEALTH_PATH" > /dev/null
+                          |test "$(curl -fsS --max-time 5 "$APP_ORIGIN/quote/750")" = '550'
+                          |echo 'shipping-api functional smoke check passed'
+                          |
+                          |zap_home="$(mktemp -d)"
+                          |mkdir "$zap_home/home"
+                          |trap 'docker rm -f "$container" >/dev/null; rm -rf "$zap_home"' EXIT
+                          |export ZAP_PLAN="$zap_home/zap.yaml"
+                          |python3 - <<'PY'
+                          |import json, os
+                          |from pathlib import Path
+                          |
+                          |origin = os.environ["APP_ORIGIN"]
+                          |plan = {
+                          |    "env": {"contexts": [{"name": "lab-candidate", "urls": [origin]}]},
+                          |    "jobs": [
+                          |        {"type": "requestor", "requests": [{
+                          |            "url": origin + os.environ["HEALTH_PATH"],
+                          |            "method": "GET",
+                          |            "responseCode": 200,
+                          |        }, {
+                          |            "url": origin + "/quote/750",
+                          |            "method": "GET",
+                          |            "responseCode": 200,
+                          |        }]},
+                          |        {"type": "passiveScan-wait", "parameters": {"maxDuration": 2}},
+                          |        {"type": "report", "parameters": {
+                          |            "template": "traditional-json",
+                          |            "reportDir": str(Path("reports").resolve()),
+                          |            "reportFile": "zap-baseline.json",
+                          |        }},
+                          |        {"type": "report", "parameters": {
+                          |            "template": "traditional-html",
+                          |            "reportDir": str(Path("reports").resolve()),
+                          |            "reportFile": "zap-baseline.html",
+                          |        }},
+                          |        {"type": "exitStatus", "parameters": {"errorLevel": "High", "warnLevel": "High"}},
+                          |    ],
+                          |}
+                          |Path(os.environ["ZAP_PLAN"]).write_text(json.dumps(plan))
+                          |PY
+                          |zap.sh -dir "$zap_home/home" -host 127.0.0.1 -port 18092 -cmd -autorun "$ZAP_PLAN"
+                          |test -s reports/zap-baseline.json
+                          |test -s reports/zap-baseline.html
+                      '''.stripMargin()
+                  }
+              }
+          }
+
+          stage('Monitoring connections') {
+              steps {
+                  sh '''
+                      |python3 - <<'PY'
+                      |import json
+                      |from urllib.request import urlopen
+                      |
+                      |with urlopen("http://prometheus:9090/api/v1/query?query=up%7Bjob%3D%22jenkins%22%7D", timeout=10) as response:
+                      |    samples = json.load(response)["data"]["result"]
+                      |if not samples or any(sample["value"][1] != "1" for sample in samples):
+                      |    raise SystemExit("Prometheus is not scraping Jenkins")
+                      |for endpoint in ("http://grafana:3000/api/health", "http://loki:3100/ready"):
+                      |    with urlopen(endpoint, timeout=10) as response:
+                      |        print(endpoint, response.status)
+                      |PY
+                  '''.stripMargin()
+              }
+          }
+
+          stage('Promotion approval') {
+              steps {
+                  script {
+                      def image = readFile('reports/published-image.txt').trim()
+                      def approver = timeout(time: 15, unit: 'MINUTES') {
+                          input id: 'promotion-approval',
+                              message: "Approve this tested Nexus candidate?\n${image}",
+                              ok: 'Approve',
+                              cancel: 'Reject',
+                              submitterParameter: 'APPROVED_BY'
+                      }
+                      writeFile file: 'reports/promotion-approval.txt',
+                          text: "Candidate: ${image}\nApprover: ${approver ?: 'unavailable'}\n"
+                  }
+              }
+          }
+      }
+
+      post {
+          always {
+              archiveArtifacts artifacts: 'reports/*,target/site/jacoco/jacoco.xml', allowEmptyArchive: true
+          }
+      }
+  }
