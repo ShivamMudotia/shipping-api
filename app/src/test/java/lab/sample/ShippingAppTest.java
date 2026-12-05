@@ -51,6 +51,13 @@ class ShippingAppTest {
     }
 
     @Test
+    void handlesMinimumWeightAndRejectsUnrepresentableWeights() throws Exception {
+        assertResponse("GET", "/quote/1", 200, "400");
+        assertResponse("GET", "/quote/-1", 400, "Weight must be between 1 and 20000 grams");
+        assertResponse("GET", "/quote/2147483648", 400, "Weight must be an integer");
+    }
+
+    @Test
     void rejectsUnknownRoutesAndWrites() throws Exception {
         assertResponse("GET", "/missing", 404, "Not found");
         assertResponse("POST", "/quote/750", 405, "Method not allowed");
