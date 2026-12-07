@@ -62,64 +62,6 @@ pipeline {
             }
         }
 
-        stage('ForgeAI Pipeline Intelligence') {
-            steps {
-                script {
-                    catchError(
-                        buildResult: 'SUCCESS',
-                        stageResult: 'UNSTABLE',
-                        catchInterruptions: false
-                    ) {
-                        def report = forgeAI(
-                            analyzers: ['pipeline-advisor'],
-                            sourceGlob: 'Jenkinsfile',
-                            scope: 'all',
-                            contextInfo: '''
-                                Analyze CI/CD pipeline engineering only.
-
-                                Focus on:
-                                - Pipeline execution efficiency
-                                - Stage parallelization
-                                - Build and dependency caching
-                                - Resource utilization
-                                - Failure resilience and recovery
-                                - Pipeline reliability
-                                - Shared library usage
-                                - Pipeline standardization
-                                - CI/CD engineering best practices
-                                - Reduction of build and delivery lead time
-
-                                Do not analyze application source code.
-                                Preserve existing security scans,
-                                quality gates and promotion controls.
-                            ''',
-                            failOnCritical: false
-                        )
-
-                        echo "ForgeAI Pipeline Score: ${report.compositeScore}/10"
-                        echo "ForgeAI Total Findings: ${report.totalFindings}"
-                        echo "ForgeAI Critical Findings: ${report.criticalCount}"
-                        echo "ForgeAI Failed Analyzers: ${report.failedAnalyzers}"
-                        echo "ForgeAI Analysis Scope: ${report.analysisScope}"
-                        echo "ForgeAI Files Analyzed: ${report.filesAnalyzed}"
-                        echo "ForgeAI SARIF Report: ${report.sarifFile}"
-
-                        if (report.failedAnalyzers) {
-                            error("ForgeAI analyzers failed: ${report.failedAnalyzers}")
-                        }
-                    }
-                }
-            }
-            post {
-                always {
-                    archiveArtifacts(
-                        artifacts: 'forgeai-reports/**',
-                        allowEmptyArchive: true
-                    )
-                }
-            }
-        }
-
         stage('Gitleaks') {
             steps {
                 scanLabSecrets()
@@ -139,10 +81,7 @@ pipeline {
 
         stage('Semgrep and dependency checks') {
             steps {
-                scanLabSourceAndDependencies(
-                    jarPath: params.JAR_PATH,
-                    imageName: params.IMAGE_NAME
-                )
+                scanLabSourceAndDependencies(jarPath: params.JAR_PATH, imageName: params.IMAGE_NAME)
             }
         }
 
@@ -155,10 +94,7 @@ pipeline {
         stage('Docker build, Trivy and Syft') {
             steps {
                 script {
-                    env.CANDIDATE = buildLabImage(
-                        env.REGISTRY_FOR_DOCKER,
-                        params.IMAGE_NAME
-                    )
+                    env.CANDIDATE = buildLabImage(env.REGISTRY_FOR_DOCKER, params.IMAGE_NAME)
                 }
             }
         }
